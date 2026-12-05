@@ -1,0 +1,24 @@
+name: Windows ARM64 build (self-hosted)
+on:
+  workflow_dispatch:
+jobs:
+  build-arm64:
+    # Register a Windows ARM64 self-hosted runner with labels: self-hosted, Windows, ARM64
+    runs-on: [self-hosted, Windows, ARM64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build Tauri ARM64 bundle
+        run: npm run tauri build -- --target aarch64-pc-windows-msvc
+      - name: Upload unsigned artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctrl-windows-arm64-unsigned
+          path: src-tauri/target/aarch64-pc-windows-msvc/release/bundle/**

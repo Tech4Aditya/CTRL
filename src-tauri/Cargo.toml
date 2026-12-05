@@ -1,0 +1,31 @@
+[package]
+name = "ctrl"
+default-run = "ctrl"
+version = "3.2.0"
+description = "CTRL Personal Productivity OS"
+authors = ["Caldrith Technologies"]
+edition = "2021"
+
+[lib]
+name = "ctrl_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "ctrl-native-host"
+path = "src/bin/native_host.rs"
+
+[[bin]]
+name = "ctrl-app-guard"
+path = "src/bin/app_guard.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", features = ["json"] }
+

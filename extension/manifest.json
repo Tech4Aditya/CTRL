@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "CTRL Website Guard",
+  "version": "3.2.0",
+  "description": "Chrome website blocking with optional live CTRL policy sync.",
+  "permissions": [
+    "storage",
+    "declarativeNetRequest",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "options_page": "options.html"
+}

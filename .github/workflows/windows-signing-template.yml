@@ -1,0 +1,12 @@
+# TEMPLATE ONLY. Do not enable until an organisation-owned code-signing
+# certificate / trusted signing service and secure GitHub secrets are configured.
+# Never commit PFX files, passwords, updater private keys or tokens.
+name: Windows signing template (disabled)
+on:
+  workflow_dispatch:
+jobs:
+  signing:
+    if: ${{ false }} # deliberately disabled until signing is configured
+    runs-on: windows-latest
+    steps:
+      - run: echo "Configure trusted code signing and verify artifact provenance before enabling."
