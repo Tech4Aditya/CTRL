@@ -22,6 +22,16 @@ fn conn(app:&tauri::AppHandle)->Result<Connection,String>{
  CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY AUTOINCREMENT,started_at TEXT NOT NULL,seconds INTEGER NOT NULL,task_id INTEGER);
  CREATE TABLE IF NOT EXISTS launches(id INTEGER PRIMARY KEY AUTOINCREMENT,label TEXT NOT NULL,path TEXT NOT NULL,category TEXT NOT NULL DEFAULT 'General');
  CREATE TABLE IF NOT EXISTS schedule_blocks(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id INTEGER NOT NULL,plan_date TEXT NOT NULL,start_time TEXT NOT NULL,end_time TEXT NOT NULL,planned_minutes INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'planned',created_at TEXT NOT NULL DEFAULT '');
+ CREATE TABLE IF NOT EXISTS study_notes(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,course TEXT NOT NULL DEFAULT 'General',note_type TEXT NOT NULL DEFAULT 'Lecture',tags TEXT NOT NULL DEFAULT '',body TEXT NOT NULL DEFAULT '',pinned INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS study_labels(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE,color TEXT NOT NULL DEFAULT '#f28b45');
+ CREATE TABLE IF NOT EXISTS coding_profiles(id INTEGER PRIMARY KEY AUTOINCREMENT,platform TEXT NOT NULL,username TEXT NOT NULL,profile_url TEXT NOT NULL DEFAULT '',stats_json TEXT NOT NULL DEFAULT '{}',last_sync TEXT,UNIQUE(platform,username));
+ CREATE TABLE IF NOT EXISTS game_state(id INTEGER PRIMARY KEY CHECK(id=1),xp INTEGER NOT NULL DEFAULT 0,coins INTEGER NOT NULL DEFAULT 0,season_xp INTEGER NOT NULL DEFAULT 0,season_id TEXT NOT NULL DEFAULT '',equipped_banner TEXT NOT NULL DEFAULT 'ember',equipped_icon TEXT NOT NULL DEFAULT 'operator');
+ CREATE TABLE IF NOT EXISTS game_claims(season_id TEXT NOT NULL,rank_id TEXT NOT NULL,claimed_at TEXT NOT NULL,PRIMARY KEY(season_id,rank_id));
+ CREATE TABLE IF NOT EXISTS game_inventory(item_id TEXT PRIMARY KEY,purchased_at TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS leetcode_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,url TEXT NOT NULL DEFAULT '',difficulty TEXT NOT NULL DEFAULT 'Medium',topic TEXT NOT NULL DEFAULT '',language TEXT NOT NULL DEFAULT '',minutes INTEGER NOT NULL DEFAULT 0,reflection TEXT NOT NULL DEFAULT '',solved_on TEXT NOT NULL,created_at TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS study_habits(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,course TEXT NOT NULL DEFAULT 'General',weekly_target INTEGER NOT NULL DEFAULT 5,active INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS habit_checks(id INTEGER PRIMARY KEY AUTOINCREMENT,habit_id INTEGER NOT NULL REFERENCES study_habits(id) ON DELETE CASCADE,check_date TEXT NOT NULL,UNIQUE(habit_id,check_date));
+ CREATE TABLE IF NOT EXISTS calendar_busy(id INTEGER PRIMARY KEY AUTOINCREMENT,event_uid TEXT NOT NULL UNIQUE,title TEXT NOT NULL,event_date TEXT NOT NULL,start_time TEXT NOT NULL,end_time TEXT NOT NULL,source TEXT NOT NULL DEFAULT 'google-ics');
  ").map_err(|e|e.to_string())?;
  // Forward-only schema migration: CREATE TABLE IF NOT EXISTS does not add columns
  // to databases created by earlier CTRL releases.
@@ -44,9 +54,15 @@ fn conn(app:&tauri::AppHandle)->Result<Connection,String>{
  ensure_columns(&c,"sessions",&[("started_at","TEXT NOT NULL DEFAULT ''"),("seconds","INTEGER NOT NULL DEFAULT 0"),("task_id","INTEGER")])?;
  ensure_columns(&c,"launches",&[("label","TEXT NOT NULL DEFAULT 'Application'"),("path","TEXT NOT NULL DEFAULT ''"),("category","TEXT NOT NULL DEFAULT 'General'")])?;
  ensure_columns(&c,"schedule_blocks",&[("task_id","INTEGER NOT NULL DEFAULT 0"),("plan_date","TEXT NOT NULL DEFAULT ''"),("start_time","TEXT NOT NULL DEFAULT '09:00'"),("end_time","TEXT NOT NULL DEFAULT '10:00'"),("planned_minutes","INTEGER NOT NULL DEFAULT 60"),("status","TEXT NOT NULL DEFAULT 'planned'"),("created_at","TEXT NOT NULL DEFAULT ''")])?;
+ ensure_columns(&c,"study_notes",&[("labels","TEXT NOT NULL DEFAULT '[]'"),("color","TEXT NOT NULL DEFAULT 'default'"),("archived","INTEGER NOT NULL DEFAULT 0")])?;
+ c.execute("UPDATE study_notes SET labels=json_array(course) WHERE labels='[]' AND course!='' AND course!='General'",[]).map_err(|e|e.to_string())?;
+ c.execute("INSERT OR IGNORE INTO study_labels(name) SELECT DISTINCT course FROM study_notes WHERE course!='' AND course!='General'",[]).map_err(|e|e.to_string())?;
+ let initialized:i64=c.query_row("SELECT COUNT(*) FROM game_state WHERE id=1",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+ if initialized==0{let season=current_season_id();let season_start=format!("{season}-01");let(xp,coins,season_xp):(i64,i64,i64)=c.query_row("SELECT COALESCE(SUM(seconds/60),0)*2,COALESCE(SUM(seconds/300),0),COALESCE(SUM(CASE WHEN date(started_at,'localtime')>=?1 THEN seconds/60 ELSE 0 END),0)*2 FROM sessions",[season_start],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;c.execute("INSERT INTO game_state(id,xp,coins,season_xp,season_id) VALUES(1,?1,?2,?3,?4)",params![xp,coins,season_xp,season]).map_err(|e|e.to_string())?;}
  c.execute_batch("CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_date,due_time); CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(task_id);").map_err(|e|e.to_string())?;
  Ok(c)
 }
+fn current_season_id()->String{let now=chrono::Local::now();let first=((now.month0()/2)*2+1) as u32;format!("{}-{first:02}",now.year())}
 fn normalise_domain(value:&str)->Result<String,String>{
  let trimmed=value.trim().to_ascii_lowercase();
  let host0=trimmed.strip_prefix("https://").or_else(||trimmed.strip_prefix("http://")).unwrap_or(&trimmed);
@@ -202,8 +218,22 @@ fn wait_for_app_guard()->Result<bool,String>{
 #[tauri::command] fn delete_task(app:tauri::AppHandle,id:i64)->Result<(),String>{conn(&app)?.execute("DELETE FROM tasks WHERE id=?1",[id]).map_err(|e|e.to_string())?;Ok(())}
 #[tauri::command] fn get_setting(app:tauri::AppHandle,key:String,default:String)->Result<String,String>{let c=conn(&app)?;Ok(c.query_row("SELECT value FROM settings WHERE key=?1",[key],|r|r.get(0)).optional().map_err(|e|e.to_string())?.unwrap_or(default))}
 #[tauri::command] fn set_setting(app:tauri::AppHandle,key:String,value:String)->Result<(),String>{conn(&app)?.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value]).map_err(|e|e.to_string())?;Ok(())}
-#[tauri::command] fn save_session(app:tauri::AppHandle,seconds:i64,task_id:Option<i64>)->Result<(),String>{conn(&app)?.execute("INSERT INTO sessions(started_at,seconds,task_id) VALUES(?1,?2,?3)",params![chrono::Utc::now().to_rfc3339(),seconds,task_id]).map_err(|e|e.to_string())?;Ok(())}
+#[tauri::command] fn save_session(app:tauri::AppHandle,seconds:i64,task_id:Option<i64>)->Result<(),String>{if !(1..=21600).contains(&seconds){return Err("Focus session duration must be between 1 second and 6 hours".into())}let c=conn(&app)?;let tx=c.unchecked_transaction().map_err(|e|e.to_string())?;tx.execute("INSERT INTO sessions(started_at,seconds,task_id) VALUES(?1,?2,?3)",params![chrono::Utc::now().to_rfc3339(),seconds,task_id]).map_err(|e|e.to_string())?;let xp=(seconds/60)*2;let coins=seconds/300;let season=current_season_id();tx.execute("UPDATE game_state SET xp=xp+?1,coins=coins+?2,season_xp=CASE WHEN season_id=?3 THEN season_xp+?1 ELSE ?1 END,season_id=?3 WHERE id=1",params![xp,coins,season]).map_err(|e|e.to_string())?;tx.commit().map_err(|e|e.to_string())?;Ok(())}
 #[tauri::command] fn get_stats(app:tauri::AppHandle)->Result<serde_json::Value,String>{let c=conn(&app)?;let completed:i64=c.query_row("SELECT COUNT(*) FROM tasks WHERE completed=1",[],|r|r.get(0)).map_err(|e|e.to_string())?;let total:i64=c.query_row("SELECT COUNT(*) FROM tasks",[],|r|r.get(0)).map_err(|e|e.to_string())?;let focus:i64=c.query_row("SELECT COALESCE(SUM(seconds),0) FROM sessions",[],|r|r.get(0)).map_err(|e|e.to_string())?;Ok(serde_json::json!({"completed":completed,"total":total,"focusSeconds":focus}))}
+#[tauri::command]
+fn get_weekly_study_activity(app:tauri::AppHandle)->Result<Vec<serde_json::Value>,String>{
+ let c=conn(&app)?;let start=(chrono::Local::now().date_naive()-chrono::Days::new(6)).format("%Y-%m-%d").to_string();
+ let mut q=c.prepare("SELECT date(started_at,'localtime') AS study_day,COALESCE(SUM(seconds),0),COUNT(*) FROM sessions WHERE date(started_at,'localtime')>=?1 GROUP BY study_day ORDER BY study_day").map_err(|e|e.to_string())?;
+ let rows=q.query_map([start],|r|Ok(serde_json::json!({"date":r.get::<_,String>(0)?,"seconds":r.get::<_,i64>(1)?,"sessions":r.get::<_,i64>(2)?}))).map_err(|e|e.to_string())?;
+ rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+}
+#[derive(Debug,Serialize)]#[serde(rename_all="camelCase")]struct GameProfile{xp:i64,coins:i64,season_xp:i64,season_id:String,equipped_banner:String,equipped_icon:String,claimed:Vec<String>,inventory:Vec<String>}
+#[tauri::command]fn get_game_profile(app:tauri::AppHandle)->Result<GameProfile,String>{let c=conn(&app)?;let season=current_season_id();let(xp,coins,old_season,mut season_xp,equipped_banner,equipped_icon):(i64,i64,String,i64,String,String)=c.query_row("SELECT xp,coins,season_id,season_xp,equipped_banner,equipped_icon FROM game_state WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|e|e.to_string())?;if old_season!=season{c.execute("UPDATE game_state SET season_xp=0,season_id=?1 WHERE id=1",[&season]).map_err(|e|e.to_string())?;season_xp=0}let mut q=c.prepare("SELECT rank_id FROM game_claims WHERE season_id=?1").map_err(|e|e.to_string())?;let claimed=q.query_map([&season],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;let mut q=c.prepare("SELECT item_id FROM game_inventory ORDER BY purchased_at").map_err(|e|e.to_string())?;let inventory=q.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;Ok(GameProfile{xp,coins,season_xp,season_id:season,equipped_banner,equipped_icon,claimed,inventory})}
+const RANK_REWARDS:&[(&str,i64,i64)]=&[("spark",120,25),("pulse",360,50),("vector",720,100),("nova",1200,180),("apex",2000,300),("orbit",3500,450),("supernova",6000,700)];
+#[tauri::command]fn claim_rank_reward(app:tauri::AppHandle,rank_id:String)->Result<i64,String>{let c=conn(&app)?;let season=current_season_id();let(_,threshold,reward)=RANK_REWARDS.iter().find(|(id,_,_)|*id==rank_id).ok_or("Unknown rank reward")?;let season_xp:i64=c.query_row("SELECT season_xp FROM game_state WHERE id=1 AND season_id=?1",[&season],|r|r.get(0)).optional().map_err(|e|e.to_string())?.unwrap_or(0);if season_xp<*threshold{return Err("Focus more to unlock this rank reward".into())}let tx=c.unchecked_transaction().map_err(|e|e.to_string())?;let result=tx.execute("INSERT OR IGNORE INTO game_claims(season_id,rank_id,claimed_at) VALUES(?1,?2,?3)",params![season,rank_id,chrono::Utc::now().to_rfc3339()]).map_err(|e|e.to_string())?;if result==0{return Err("This rank reward was already claimed this season".into())}tx.execute("UPDATE game_state SET coins=coins+?1 WHERE id=1",[reward]).map_err(|e|e.to_string())?;tx.commit().map_err(|e|e.to_string())?;Ok(*reward)}
+const COSMETICS:&[(&str,&str,i64,&str)]=&[("banner_nebula","banner",150,"Nebula Flow"),("banner_circuit","banner",220,"Circuit Bloom"),("banner_aurora","banner",300,"Aurora Field"),("icon_orbit","icon",100,"Orbit Core"),("icon_phoenix","icon",180,"Phoenix Spark"),("icon_holo","icon",260,"Holo Operator")];
+#[tauri::command]fn purchase_cosmetic(app:tauri::AppHandle,item_id:String)->Result<(),String>{let(_,_,cost,_)=COSMETICS.iter().find(|(id,_,_,_)|*id==item_id).ok_or("Unknown cosmetic")?;let c=conn(&app)?;let tx=c.unchecked_transaction().map_err(|e|e.to_string())?;let owned:i64=tx.query_row("SELECT COUNT(*) FROM game_inventory WHERE item_id=?1",[&item_id],|r|r.get(0)).map_err(|e|e.to_string())?;if owned>0{return Err("Already owned".into())}let coins:i64=tx.query_row("SELECT coins FROM game_state WHERE id=1",[],|r|r.get(0)).map_err(|e|e.to_string())?;if coins<*cost{return Err("Not enough focus coins yet".into())}tx.execute("UPDATE game_state SET coins=coins-?1 WHERE id=1",[cost]).map_err(|e|e.to_string())?;tx.execute("INSERT INTO game_inventory(item_id,purchased_at) VALUES(?1,?2)",params![item_id,chrono::Utc::now().to_rfc3339()]).map_err(|e|e.to_string())?;tx.commit().map_err(|e|e.to_string())?;Ok(())}
+#[tauri::command]fn equip_cosmetic(app:tauri::AppHandle,item_id:String,kind:String)->Result<(),String>{if !["banner","icon"].contains(&kind.as_str()){return Err("Invalid cosmetic type".into())}let exists=COSMETICS.iter().any(|(id,k,_,_)|*id==item_id&&*k==kind);let default=if kind=="banner"{"ember"}else{"operator"};if item_id!=default&&!exists{return Err("Unknown cosmetic".into())}let c=conn(&app)?;if item_id!=default{let owned:i64=c.query_row("SELECT COUNT(*) FROM game_inventory WHERE item_id=?1",[&item_id],|r|r.get(0)).map_err(|e|e.to_string())?;if owned==0{return Err("Purchase this cosmetic before equipping it".into())}}let column=if kind=="banner"{"equipped_banner"}else{"equipped_icon"};c.execute(&format!("UPDATE game_state SET {column}=?1 WHERE id=1"),[item_id]).map_err(|e|e.to_string())?;Ok(())}
 #[derive(Debug, Serialize)]
 struct LaunchItem { id:i64, label:String, path:String, category:String }
 #[tauri::command] fn list_launches(app:tauri::AppHandle)->Result<Vec<LaunchItem>,String>{
@@ -268,11 +298,18 @@ fn get_adaptive_insights(app:tauri::AppHandle)->Result<Vec<serde_json::Value>,St
 struct ScheduleBlock { id:i64, task_id:i64, title:String, category:String, priority:String, plan_date:String, start_time:String, end_time:String, planned_minutes:i64, status:String, estimate:i64, due_date:Option<String> }
 fn minutes_of(t:&str)->Result<i64,String>{let p:Vec<&str>=t.split(':').collect();if p.len()!=2{return Err("Time must use HH:MM".into())}let h:i64=p[0].parse().map_err(|_|"Invalid hour")?;let m:i64=p[1].parse().map_err(|_|"Invalid minute")?;if h>23||m>59{return Err("Invalid time".into())}Ok(h*60+m)}
 fn hhmm(m:i64)->String{format!("{:02}:{:02}",(m/60)%24,m%60)}
+fn next_free_window(mut cursor:i64,finish:i64,busy:&[(i64,i64)])->Option<(i64,i64)>{
+ for (start,end) in busy{if *end<=cursor||*start>=finish{continue}if *start>cursor{return Some((cursor,(*start).min(finish)))}cursor=cursor.max(*end);if cursor>=finish{return None}}
+ (cursor<finish).then_some((cursor,finish))
+}
 #[tauri::command]
 fn generate_daily_plan(app:tauri::AppHandle,plan_date:String,start_time:String,end_time:String,break_minutes:i64)->Result<Vec<ScheduleBlock>,String>{
  let _date=chrono::NaiveDate::parse_from_str(&plan_date,"%Y-%m-%d").map_err(|_|"Invalid plan date")?;
  let mut cursor=minutes_of(&start_time)?;let finish=minutes_of(&end_time)?;if finish<=cursor{return Err("End time must be later than start time".into())}
  let c=conn(&app)?;
+ let mut busy_query=c.prepare("SELECT start_time,end_time FROM calendar_busy WHERE event_date=?1 ORDER BY start_time").map_err(|e|e.to_string())?;
+ let busy_rows=busy_query.query_map([&plan_date],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(|e|e.to_string())?;
+ let busy=busy_rows.filter_map(|row|row.ok()).filter_map(|(start,end)|Some((minutes_of(&start).ok()?,minutes_of(&end).ok()?))).collect::<Vec<_>>();drop(busy_query);
  let mut q=c.prepare("SELECT id,title,category,priority,estimate,due_date,due_time FROM tasks WHERE completed=0 ORDER BY CASE WHEN due_date IS NULL THEN 1 ELSE 0 END,due_date,CASE WHEN due_time IS NULL THEN 1 ELSE 0 END,due_time,CASE priority WHEN 'High' THEN 0 WHEN 'Medium' THEN 1 ELSE 2 END,estimate DESC").map_err(|e|e.to_string())?;
  let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<String>>(6)?))).map_err(|e|e.to_string())?;
  let tasks=rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;drop(q);
@@ -286,7 +323,8 @@ fn generate_daily_plan(app:tauri::AppHandle,plan_date:String,start_time:String,e
   let calibrated=if samples>=2 {((estimate as f64*0.65)+(actual*0.35)).round() as i64}else{estimate};
   let mut remaining=calibrated.clamp(15,240);
   while remaining>0 && cursor<task_finish {
-   let chunk=remaining.min(60).min(task_finish-cursor);if chunk<15{break}
+   let Some((free_start,free_end))=next_free_window(cursor,task_finish,&busy) else {break};cursor=free_start;
+   let available=free_end-cursor;let chunk=remaining.min(60).min(available);if chunk<15{cursor=free_end;continue}
    let end=cursor+chunk;
    c.execute("INSERT INTO schedule_blocks(task_id,plan_date,start_time,end_time,planned_minutes,status,created_at) VALUES(?1,?2,?3,?4,?5,'planned',?6)",params![task_id,plan_date,hhmm(cursor),hhmm(end),chunk,chrono::Utc::now().to_rfc3339()]).map_err(|e|e.to_string())?;
    cursor=end;remaining-=chunk;
@@ -306,9 +344,92 @@ fn list_schedule_blocks_inner(c:&Connection,date:&str)->Result<Vec<ScheduleBlock
 #[tauri::command] fn update_schedule_status(app:tauri::AppHandle,id:i64,status:String)->Result<(),String>{if !["planned","done","skipped"].contains(&status.as_str()){return Err("Invalid schedule status".into())}conn(&app)?.execute("UPDATE schedule_blocks SET status=?1 WHERE id=?2",params![status,id]).map_err(|e|e.to_string())?;Ok(())}
 #[tauri::command] fn delete_schedule_block(app:tauri::AppHandle,id:i64)->Result<(),String>{conn(&app)?.execute("DELETE FROM schedule_blocks WHERE id=?1",[id]).map_err(|e|e.to_string())?;Ok(())}
 
+#[derive(Debug,Serialize,Deserialize,Clone)]
+#[serde(rename_all="camelCase")]
+struct StudyNote { id:Option<i64>, title:String, course:String, note_type:String, tags:String, body:String, pinned:bool, labels:Vec<String>, color:String, archived:bool }
+#[tauri::command]
+fn list_study_notes(app:tauri::AppHandle)->Result<Vec<StudyNote>,String>{
+ let c=conn(&app)?;let mut q=c.prepare("SELECT id,title,course,note_type,tags,body,pinned,labels,color,archived FROM study_notes ORDER BY pinned DESC,updated_at DESC").map_err(|e|e.to_string())?;
+ let rows=q.query_map([],|r|{let course:String=r.get(2)?;let raw:String=r.get(7)?;let labels=serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();Ok(StudyNote{id:Some(r.get(0)?),title:r.get(1)?,course,note_type:r.get(3)?,tags:r.get(4)?,body:r.get(5)?,pinned:r.get::<_,i64>(6)?!=0,labels,color:r.get(8)?,archived:r.get::<_,i64>(9)?!=0})}).map_err(|e|e.to_string())?;
+ rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+}
+#[tauri::command]
+fn save_study_note(app:tauri::AppHandle,note:StudyNote)->Result<i64,String>{
+ if note.title.trim().is_empty(){return Err("Give the note a title before saving".into())}if note.title.len()>180||note.body.len()>1_000_000{return Err("Note is too large to save".into())}
+ let c=conn(&app)?;let now=chrono::Utc::now().to_rfc3339();let pinned=if note.pinned{1}else{0};let archived=if note.archived{1}else{0};let labels=serde_json::to_string(&note.labels).map_err(|e|e.to_string())?;let course=note.labels.first().cloned().unwrap_or_else(||"General".into());
+ if let Some(id)=note.id{c.execute("UPDATE study_notes SET title=?1,course=?2,note_type=?3,tags=?4,body=?5,pinned=?6,labels=?7,color=?8,archived=?9,updated_at=?10 WHERE id=?11",params![note.title.trim(),course,note.note_type,note.tags,note.body,pinned,labels,note.color,archived,now,id]).map_err(|e|e.to_string())?;Ok(id)}else{c.execute("INSERT INTO study_notes(title,course,note_type,tags,body,pinned,labels,color,archived,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",params![note.title.trim(),course,note.note_type,note.tags,note.body,pinned,labels,note.color,archived,now]).map_err(|e|e.to_string())?;Ok(c.last_insert_rowid())}
+}
+#[tauri::command] fn delete_study_note(app:tauri::AppHandle,id:i64)->Result<(),String>{conn(&app)?.execute("DELETE FROM study_notes WHERE id=?1",[id]).map_err(|e|e.to_string())?;Ok(())}
+
+#[derive(Debug,Serialize,Deserialize,Clone)]#[serde(rename_all="camelCase")]struct StudyLabel{id:i64,name:String,color:String}
+#[tauri::command]fn list_study_labels(app:tauri::AppHandle)->Result<Vec<StudyLabel>,String>{let c=conn(&app)?;let mut q=c.prepare("SELECT id,name,color FROM study_labels ORDER BY name COLLATE NOCASE").map_err(|e|e.to_string())?;let rows=q.query_map([],|r|Ok(StudyLabel{id:r.get(0)?,name:r.get(1)?,color:r.get(2)?})).map_err(|e|e.to_string())?;rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())}
+#[tauri::command]fn save_study_label(app:tauri::AppHandle,name:String,color:String)->Result<(),String>{let name=name.trim();if name.is_empty()||name.len()>36{return Err("Label must be 1–36 characters".into())}if !color.starts_with('#')||color.len()!=7||!color[1..].chars().all(|c|c.is_ascii_hexdigit()){return Err("Choose a valid label colour".into())}conn(&app)?.execute("INSERT INTO study_labels(name,color) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET color=excluded.color",params![name,color]).map_err(|e|e.to_string())?;Ok(())}
+#[tauri::command]fn delete_study_label(app:tauri::AppHandle,name:String)->Result<(),String>{let c=conn(&app)?;let mut q=c.prepare("SELECT id,labels FROM study_notes").map_err(|e|e.to_string())?;let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(|e|e.to_string())?;let all=rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;drop(q);for(id,raw)in all{let mut labels=serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();labels.retain(|x|x!=&name);c.execute("UPDATE study_notes SET labels=?1,course=?2 WHERE id=?3",params![serde_json::to_string(&labels).map_err(|e|e.to_string())?,labels.first().cloned().unwrap_or_else(||"General".into()),id]).map_err(|e|e.to_string())?;}c.execute("DELETE FROM study_labels WHERE name=?1",[name]).map_err(|e|e.to_string())?;Ok(())}
+
+#[derive(Debug,Serialize,Deserialize,Clone)]
+#[serde(rename_all="camelCase")]
+struct LeetCodeLog { id:Option<i64>, title:String, url:String, difficulty:String, topic:String, language:String, minutes:i64, reflection:String, solved_on:String }
+#[tauri::command]
+fn list_leetcode_logs(app:tauri::AppHandle)->Result<Vec<LeetCodeLog>,String>{
+ let c=conn(&app)?;let mut q=c.prepare("SELECT id,title,url,difficulty,topic,language,minutes,reflection,solved_on FROM leetcode_logs ORDER BY solved_on DESC,id DESC").map_err(|e|e.to_string())?;
+ let rows=q.query_map([],|r|Ok(LeetCodeLog{id:Some(r.get(0)?),title:r.get(1)?,url:r.get(2)?,difficulty:r.get(3)?,topic:r.get(4)?,language:r.get(5)?,minutes:r.get(6)?,reflection:r.get(7)?,solved_on:r.get(8)?})).map_err(|e|e.to_string())?;
+ rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+}
+#[tauri::command]
+fn add_leetcode_log(app:tauri::AppHandle,entry:LeetCodeLog)->Result<i64,String>{
+ if entry.title.trim().is_empty(){return Err("Add a problem title first".into())}if !["Easy","Medium","Hard"].contains(&entry.difficulty.as_str()){return Err("Choose a valid difficulty".into())}if entry.minutes<0||entry.minutes>1440{return Err("Time spent must be between 0 and 1440 minutes".into())}
+ let c=conn(&app)?;c.execute("INSERT INTO leetcode_logs(title,url,difficulty,topic,language,minutes,reflection,solved_on,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![entry.title.trim(),entry.url.trim(),entry.difficulty,entry.topic.trim(),entry.language.trim(),entry.minutes,entry.reflection,entry.solved_on,chrono::Utc::now().to_rfc3339()]).map_err(|e|e.to_string())?;Ok(c.last_insert_rowid())
+}
+#[tauri::command] fn delete_leetcode_log(app:tauri::AppHandle,id:i64)->Result<(),String>{conn(&app)?.execute("DELETE FROM leetcode_logs WHERE id=?1",[id]).map_err(|e|e.to_string())?;Ok(())}
+
+#[derive(Debug,Serialize)]#[serde(rename_all="camelCase")]struct CodingProfile{id:i64,platform:String,username:String,profile_url:String,stats:serde_json::Value,last_sync:Option<String>}
+fn coding_profile_url(platform:&str,user:&str)->String{match platform{"LeetCode"=>format!("https://leetcode.com/u/{user}/"),"Codeforces"=>format!("https://codeforces.com/profile/{user}"),"CodeChef"=>format!("https://www.codechef.com/users/{user}"),"AtCoder"=>format!("https://atcoder.jp/users/{user}"),"GeeksforGeeks"=>format!("https://www.geeksforgeeks.org/user/{user}/"),"HackerRank"=>format!("https://www.hackerrank.com/profile/{user}"),"Codolio"=>format!("https://codolio.com/profile/{user}"),_=>user.to_string()}}
+#[tauri::command]fn list_coding_profiles(app:tauri::AppHandle)->Result<Vec<CodingProfile>,String>{let c=conn(&app)?;let mut q=c.prepare("SELECT id,platform,username,profile_url,stats_json,last_sync FROM coding_profiles ORDER BY platform,username").map_err(|e|e.to_string())?;let rows=q.query_map([],|r|{let raw:String=r.get(4)?;Ok(CodingProfile{id:r.get(0)?,platform:r.get(1)?,username:r.get(2)?,profile_url:r.get(3)?,stats:serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null),last_sync:r.get(5)?})}).map_err(|e|e.to_string())?;rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())}
+#[tauri::command]fn add_coding_profile(app:tauri::AppHandle,platform:String,username:String)->Result<i64,String>{let platform=platform.trim();let username=username.trim().trim_start_matches('@');if !["LeetCode","Codeforces","CodeChef","AtCoder","GeeksforGeeks","HackerRank","Codolio","Other"].contains(&platform){return Err("Choose a supported coding platform".into())}if username.is_empty()||username.len()>100{return Err("Enter a public username or profile URL".into())}if platform=="Other"&&!username.starts_with("https://"){return Err("For Other, paste a complete HTTPS profile URL".into())}if ["LeetCode","Codeforces"].contains(&platform)&&!username.starts_with("https://")&&!username.chars().all(|c|c.is_ascii_alphanumeric()||"_.-".contains(c)){return Err("That profile handle contains unsupported characters".into())}let url=if username.starts_with("https://"){username.to_string()}else{coding_profile_url(platform,username)};let user=if username.starts_with("https://"){username.trim_end_matches('/').rsplit('/').next().unwrap_or(username).to_string()}else{username.to_string()};let c=conn(&app)?;c.execute("INSERT INTO coding_profiles(platform,username,profile_url) VALUES(?1,?2,?3) ON CONFLICT(platform,username) DO UPDATE SET profile_url=excluded.profile_url",params![platform,user,url]).map_err(|e|e.to_string())?;c.query_row("SELECT id FROM coding_profiles WHERE platform=?1 AND username=?2",params![platform,user],|r|r.get(0)).map_err(|e|e.to_string())}
+#[tauri::command]fn delete_coding_profile(app:tauri::AppHandle,id:i64)->Result<(),String>{conn(&app)?.execute("DELETE FROM coding_profiles WHERE id=?1",[id]).map_err(|e|e.to_string())?;Ok(())}
+#[tauri::command]async fn sync_coding_profile(app:tauri::AppHandle,id:i64)->Result<CodingProfile,String>{let c=conn(&app)?;let(platform,username,url):(String,String,String)=c.query_row("SELECT platform,username,profile_url FROM coding_profiles WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;let client=reqwest::Client::builder().user_agent("CTRL Study Workspace/3.2").timeout(std::time::Duration::from_secs(15)).build().map_err(|e|e.to_string())?;let stats=match platform.as_str(){"LeetCode"=>{let body=serde_json::json!({"query":"query userPublicProfile($username: String!) { matchedUser(username: $username) { username profile { ranking } submitStats { acSubmissionNum { difficulty count } } } }","variables":{"username":username}});let response=client.post("https://leetcode.com/graphql").json(&body).send().await.map_err(|e|format!("LeetCode did not respond: {e}"))?.error_for_status().map_err(|e|format!("LeetCode request failed: {e}"))?.json::<serde_json::Value>().await.map_err(|e|e.to_string())?;let user=&response["data"]["matchedUser"];if user.is_null(){return Err("Could not find that public LeetCode profile. Check its username and profile visibility.".into())}serde_json::json!({"solved":user["submitStats"]["acSubmissionNum"],"ranking":user["profile"]["ranking"],"syncedVia":"public profile query"})},"Codeforces"=>{let response=client.get(format!("https://codeforces.com/api/user.info?handles={username}")).send().await.map_err(|e|format!("Codeforces did not respond: {e}"))?.error_for_status().map_err(|e|e.to_string())?.json::<serde_json::Value>().await.map_err(|e|e.to_string())?;let user=response["result"].get(0).ok_or("Could not find that Codeforces handle")?;serde_json::json!({"rating":user["rating"],"maxRating":user["maxRating"],"rank":user["rank"],"maxRank":user["maxRank"],"syncedVia":"Codeforces public API"})},_=>return Err("This platform is connected as a profile link. Automatic public stats sync is not available for this provider yet.".into())};let c=conn(&app)?;let now=chrono::Utc::now().to_rfc3339();c.execute("UPDATE coding_profiles SET stats_json=?1,last_sync=?2 WHERE id=?3",params![stats.to_string(),now,id]).map_err(|e|e.to_string())?;Ok(CodingProfile{id,platform,username,profile_url:url,stats,last_sync:Some(now)})}
+
+#[derive(Debug,Serialize,Deserialize,Clone)]
+#[serde(rename_all="camelCase")]
+struct StudyHabit { id:i64, title:String, course:String, weekly_target:i64, checks_this_week:i64, completed_today:bool }
+#[tauri::command]
+fn list_study_habits(app:tauri::AppHandle)->Result<Vec<StudyHabit>,String>{
+ let c=conn(&app)?;let today=chrono::Local::now().format("%Y-%m-%d").to_string();let week=(chrono::Local::now().date_naive()-chrono::Days::new(6)).format("%Y-%m-%d").to_string();
+ let mut q=c.prepare("SELECT h.id,h.title,h.course,h.weekly_target,(SELECT COUNT(*) FROM habit_checks x WHERE x.habit_id=h.id AND x.check_date>=?1 AND x.check_date<=?2),(SELECT COUNT(*) FROM habit_checks x WHERE x.habit_id=h.id AND x.check_date=?2)>0 FROM study_habits h WHERE h.active=1 ORDER BY h.id").map_err(|e|e.to_string())?;
+ let rows=q.query_map(params![week,today],|r|Ok(StudyHabit{id:r.get(0)?,title:r.get(1)?,course:r.get(2)?,weekly_target:r.get(3)?,checks_this_week:r.get(4)?,completed_today:r.get::<_,i64>(5)?!=0})).map_err(|e|e.to_string())?;
+ rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+}
+#[tauri::command]
+fn add_study_habit(app:tauri::AppHandle,title:String,course:String,weekly_target:i64)->Result<i64,String>{
+ if title.trim().is_empty()||title.len()>100{return Err("Habit name must be between 1 and 100 characters".into())}if !(1..=7).contains(&weekly_target){return Err("Weekly target must be 1–7 days".into())}
+ let c=conn(&app)?;c.execute("INSERT INTO study_habits(title,course,weekly_target,created_at) VALUES(?1,?2,?3,?4)",params![title.trim(),course.trim(),weekly_target,chrono::Utc::now().to_rfc3339()]).map_err(|e|e.to_string())?;Ok(c.last_insert_rowid())
+}
+#[tauri::command]
+fn toggle_study_habit(app:tauri::AppHandle,habit_id:i64,check_date:String)->Result<bool,String>{
+ chrono::NaiveDate::parse_from_str(&check_date,"%Y-%m-%d").map_err(|_|"Invalid date")?;let c=conn(&app)?;let exists:i64=c.query_row("SELECT COUNT(*) FROM habit_checks WHERE habit_id=?1 AND check_date=?2",params![habit_id,check_date],|r|r.get(0)).map_err(|e|e.to_string())?;
+ if exists>0{c.execute("DELETE FROM habit_checks WHERE habit_id=?1 AND check_date=?2",params![habit_id,check_date]).map_err(|e|e.to_string())?;Ok(false)}else{c.execute("INSERT INTO habit_checks(habit_id,check_date) VALUES(?1,?2)",params![habit_id,check_date]).map_err(|e|e.to_string())?;Ok(true)}
+}
+#[tauri::command] fn delete_study_habit(app:tauri::AppHandle,id:i64)->Result<(),String>{conn(&app)?.execute("DELETE FROM study_habits WHERE id=?1",[id]).map_err(|e|e.to_string())?;conn(&app)?.execute("DELETE FROM habit_checks WHERE habit_id=?1",[id]).map_err(|e|e.to_string())?;Ok(())}
+
+#[derive(Debug,Serialize,Deserialize,Clone)]
+#[serde(rename_all="camelCase")]
+struct CalendarBusyEvent { uid:String, title:String, date:String, start_time:String, end_time:String }
+#[tauri::command]
+fn import_calendar_events(app:tauri::AppHandle,events:Vec<CalendarBusyEvent>)->Result<usize,String>{
+ if events.len()>3000{return Err("Calendar import is limited to 3000 events at a time".into())}let c=conn(&app)?;let tx=c.unchecked_transaction().map_err(|e|e.to_string())?;
+ tx.execute("DELETE FROM calendar_busy WHERE source='google-ics'",[]).map_err(|e|e.to_string())?;
+ for event in &events{chrono::NaiveDate::parse_from_str(&event.date,"%Y-%m-%d").map_err(|_|format!("Invalid event date: {}",event.date))?;minutes_of(&event.start_time)?;minutes_of(&event.end_time)?;if minutes_of(&event.end_time)?<=minutes_of(&event.start_time)?{continue}tx.execute("INSERT INTO calendar_busy(event_uid,title,event_date,start_time,end_time,source) VALUES(?1,?2,?3,?4,?5,'google-ics') ON CONFLICT(event_uid) DO UPDATE SET title=excluded.title,event_date=excluded.event_date,start_time=excluded.start_time,end_time=excluded.end_time,source=excluded.source",params![event.uid,event.title,event.date,event.start_time,event.end_time]).map_err(|e|e.to_string())?;}
+ tx.commit().map_err(|e|e.to_string())?;Ok(events.len())
+}
+#[tauri::command]
+fn list_calendar_busy(app:tauri::AppHandle,event_date:String)->Result<Vec<CalendarBusyEvent>,String>{
+ let c=conn(&app)?;let mut q=c.prepare("SELECT event_uid,title,event_date,start_time,end_time FROM calendar_busy WHERE event_date=?1 ORDER BY start_time").map_err(|e|e.to_string())?;
+ let rows=q.query_map([event_date],|r|Ok(CalendarBusyEvent{uid:r.get(0)?,title:r.get(1)?,date:r.get(2)?,start_time:r.get(3)?,end_time:r.get(4)?})).map_err(|e|e.to_string())?;rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(){
- tauri::Builder::default().invoke_handler(tauri::generate_handler![list_tasks,add_task,update_task,toggle_task,delete_task,get_setting,set_setting,save_session,get_stats,list_launches,add_launch,delete_launch,launch_app,export_backup,ollama_analyse_task,ollama_list_models,get_adaptive_insights,generate_daily_plan,list_schedule_blocks,update_schedule_status,delete_schedule_block,get_blocked_domains,set_blocked_domains,configure_chrome_bridge,write_guard_config,install_app_guard,app_guard_status]).run(tauri::generate_context!()).expect("error while running CTRL");
+ tauri::Builder::default().invoke_handler(tauri::generate_handler![list_tasks,add_task,update_task,toggle_task,delete_task,get_setting,set_setting,save_session,get_stats,get_weekly_study_activity,get_game_profile,claim_rank_reward,purchase_cosmetic,equip_cosmetic,list_launches,add_launch,delete_launch,launch_app,export_backup,ollama_analyse_task,ollama_list_models,get_adaptive_insights,generate_daily_plan,list_schedule_blocks,update_schedule_status,delete_schedule_block,list_study_notes,save_study_note,delete_study_note,list_study_labels,save_study_label,delete_study_label,list_coding_profiles,add_coding_profile,delete_coding_profile,sync_coding_profile,list_leetcode_logs,add_leetcode_log,delete_leetcode_log,list_study_habits,add_study_habit,toggle_study_habit,delete_study_habit,import_calendar_events,list_calendar_busy,get_blocked_domains,set_blocked_domains,configure_chrome_bridge,write_guard_config,install_app_guard,app_guard_status]).run(tauri::generate_context!()).expect("error while running CTRL");
 }
 
 #[cfg(test)]
